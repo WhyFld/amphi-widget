@@ -22,6 +22,8 @@ const BRAND_ID = window.AMPHI_BRAND_ID || urlParams.get('brand_id') || '3c4b9a71
   let widgetContainer = null;
   let minimizedIcon = null;
   let shouldAutoOpen = false;
+  // Set when the visitor submits a response on this page ({brandId, campaignId}).
+  let completedHere = null;
 
   // ---- Coin personalisation (brand-level). Defaults = the classic coin. ----
   const COIN_THEMES = {
@@ -59,8 +61,33 @@ const BRAND_ID = window.AMPHI_BRAND_ID || urlParams.get('brand_id') || '3c4b9a71
   }
 
   // Check if current campaign is completed
+  // Has this browser already responded to this campaign? (per brand + campaign)
+  function hasCompleted(campaignId) {
+    try { return localStorage.getItem(`amphi_completed_${BRAND_ID}_${campaignId}`) === 'true'; }
+    catch (e) { return false; }
+  }
+
+  // Remember that this browser has responded, so later page views skip the coin.
+  function rememberCompletion(brandId, campaignId) {
+    if (!brandId || !campaignId) return;
+    try { localStorage.setItem(`amphi_completed_${brandId}_${campaignId}`, 'true'); } catch (e) {}
+  }
+
+  // true = don't show the coin (no live campaign, or already responded).
   async function checkCampaignCompletion() {
     try {
+      const campaignId = await getActiveCampaignId();
+      if (!campaignId) return true;          // No active campaign → don't show
+      return hasCompleted(campaignId);
+    } catch (error) {
+      console.error('AMPHI: Failed to check campaign completion', error);
+      return false; // Show icon on error (safer)
+    }
+  }
+
+  // The brand's live campaign id, or null if none. Throws on network errors.
+  async function getActiveCampaignId() {
+    {
       // Fetch active campaign for this brand
       const SUPABASE_URL = 'https://puhsbgrublugmqqgvmqd.supabase.co';
       const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InB1aHNiZ3J1Ymx1Z21xcWd2bXFkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjAwMTE5MjQsImV4cCI6MjA3NTU4NzkyNH0.tFzNj4RMmgxa2hm_nf0IR1dvedy2u3GST2LmjLeV6WE';
@@ -80,24 +107,11 @@ const BRAND_ID = window.AMPHI_BRAND_ID || urlParams.get('brand_id') || '3c4b9a71
         }
       );
 
+      // A failed request throws, so callers keep their "show on error" behaviour.
+      if (!response.ok) throw new Error('tasks request failed: ' + response.status);
       const campaigns = await response.json();
-
-      // No active campaigns
-      if (!campaigns || campaigns.length === 0) {
-        return true; // Don't show icon
-      }
-
-      const campaignId = campaigns[0].id;
-
-      // Check localStorage for completion
-      const completionKey = `amphi_completed_${BRAND_ID}_${campaignId}`;
-      const isCompleted = localStorage.getItem(completionKey) === 'true';
-
-      return isCompleted;
-
-    } catch (error) {
-      console.error('AMPHI: Failed to check campaign completion', error);
-      return false; // Show icon on error (safer)
+      if (!Array.isArray(campaigns) || campaigns.length === 0) return null;
+      return campaigns[0].id;
     }
   }
 
@@ -331,7 +345,7 @@ function createMinimizedIcon() {
     // aggressively, so widget.html changes don't reach returning visitors until
     // their cache expires. Appending a version makes each release a new URL, so
     // the popup always loads fresh. Bump WIDGET_VERSION whenever widget.html changes.
-    var WIDGET_VERSION = '20261106';
+    var WIDGET_VERSION = '20261201';
     iframe.src = WIDGET_URL + '?brand=' + BRAND_ID + (coinTheme ? '&theme=' + encodeURIComponent(coinTheme) : '') + '&v=' + WIDGET_VERSION;
     iframe.allow = 'camera *; microphone *; display-capture *; clipboard-write *';
     iframe.style.cssText = `
@@ -364,6 +378,15 @@ function createMinimizedIcon() {
       case 'hide_icon_forever':
         hideIconPermanently(event.data.brandId, event.data.campaignId);
         break;
+
+      case 'campaign_completed':
+        // Sent by the pop-up the moment a response is submitted (before the
+        // thanks screen), so the coin remembers even if the shopper never taps
+        // Done — otherwise the next page draws the coin, then the pop-up hides
+        // it a moment later (a visible flicker).
+        rememberCompletion(event.data.brandId, event.data.campaignId);
+        completedHere = { brandId: event.data.brandId, campaignId: event.data.campaignId };
+        break;
     }
   }
 
@@ -380,6 +403,12 @@ function createMinimizedIcon() {
 
   // Minimize widget
   function minimizeWidget() {
+  // Already responded on this page: closing the pop-up (X) retires the coin
+  // too, rather than leaving it to vanish when tapped.
+  if (completedHere) {
+    hideIconPermanently(completedHere.brandId, completedHere.campaignId);
+    return;
+  }
   if (widgetContainer) {
     widgetContainer.style.display = 'none';
     if (minimizedIcon) {
@@ -446,8 +475,18 @@ function createMinimizedIcon() {
     // window.AMPHI_FORCE_SHOW (used by the staging coin sandbox) renders the coin
     // regardless of campaign/completion state, so the coin can be designed in
     // isolation. Off by default → production behaviour is unchanged.
+    // It still respects "already responded": otherwise the coin is drawn, then
+    // the pop-up hides it a moment later (a flicker on every refresh).
     if (window.AMPHI_FORCE_SHOW) {
-      coinConfig = await fetchCoinConfig();
+      const [activeId, cfg] = await Promise.all([
+        getActiveCampaignId().catch(() => null),   // unknown → still show (sandbox)
+        fetchCoinConfig()
+      ]);
+      coinConfig = cfg;
+      if (activeId && hasCompleted(activeId)) {
+        console.log('ℹ️ AMPHI: Already responded to this campaign, not showing the coin');
+        return;
+      }
       show();
       return;
     }

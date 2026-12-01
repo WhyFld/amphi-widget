@@ -1846,7 +1846,15 @@ async function handleFreeSubmission() {
 
     // Mark campaign completed for this user
     markCampaignCompleted(campaign.id);
-  
+
+    // Tell the coin right away (most shoppers never tap Done), so it remembers
+    // too and isn't drawn-then-hidden on the next page. Older coins ignore this.
+    window.parent.postMessage({
+      action: 'campaign_completed',
+      brandId: BRAND_ID,
+      campaignId: campaign.id
+    }, '*');
+
     // Show success — Done-to-close for every campaign; reveal the reward if any.
     const _hasReward = campaign.reward_code && campaign.reward_label;
     document.getElementById('content').innerHTML = `
